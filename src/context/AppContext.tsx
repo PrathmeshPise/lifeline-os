@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState } from 'react';
+import React, { createContext, useContext, useEffect, useState } from 'react';
 import {
   DEMO_AMBULANCES,
   DEMO_DONORS,
@@ -6,12 +6,14 @@ import {
   DEMO_REQUESTS,
   DEMO_VOLUNTEERS,
 } from '../data/mockData';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import {
   Ambulance,
   BloodDonor,
   EmergencyRequest,
   Hospital,
   RequestStatus,
+  TimelineEntry,
   ToastMessage,
   Volunteer,
   VolunteerTaskStatus,
@@ -24,6 +26,7 @@ interface AppContextValue {
   ambulances: Ambulance[];
   volunteers: Volunteer[];
   toasts: ToastMessage[];
+  storageMode: 'supabase' | 'local-storage';
   addToast: (toast: Omit<ToastMessage, 'id'>) => void;
   dismissToast: (id: string) => void;
   addRequest: (
@@ -49,18 +52,199 @@ interface AppContextValue {
 
 const AppContext = createContext<AppContextValue | undefined>(undefined);
 
+const LS_KEYS = {
+  requests: 'lifeline_os_requests_v1',
+  donors: 'lifeline_os_donors_v1',
+  hospitals: 'lifeline_os_hospitals_v1',
+  volunteers: 'lifeline_os_volunteers_v1',
+};
+
+function readLocal<T>(key: string, fallback: T): T {
+  if (isSupabaseConfigured) return fallback;
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeLocal<T>(key: string, value: T) {
+  if (isSupabaseConfigured) return;
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota errors (e.g., large base64 attachments)
+  }
+}
+
 function formatClockTime(): string {
   const now = new Date();
   return now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
+/* ---------- Supabase Row Mappers ---------- */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mapHospitalFromDb(row: any): Hospital {
+  return {
+    id: row.id,
+    name: row.name,
+    location: row.location,
+    lat: row.lat,
+    lng: row.lng,
+    availableBeds: row.available_beds,
+    totalBeds: row.total_beds,
+    icuAvailable: row.icu_available,
+    icuTotal: row.icu_total,
+    facilities: row.facilities || [],
+    availabilityStatus: row.availability_status,
+    phone: row.phone,
+    lastUpdated: row.last_updated || 'Just now',
+  };
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mapDonorFromDb(row: any): BloodDonor {
+  return {
+    id: row.id,
+    name: row.name,
+    bloodGroup: row.blood_group,
+    location: row.location,
+    lat: row.lat,
+    lng: row.lng,
+    available: row.available,
+    contactPhone: row.contact_phone,
+    lastDonated: row.last_donated || 'Newly Registered',
+    bloodBankVerificationNote:
+      row.blood_bank_verification_note ||
+      'Requires hospital blood bank cross-match verification before transfusion.',
+  };
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mapAmbulanceFromDb(row: any): Ambulance {
+  return {
+    id: row.id,
+    unitCode: row.unit_code,
+    type: row.type,
+    location: row.location,
+    lat: row.lat,
+    lng: row.lng,
+    status: row.status,
+    etaMinutes: row.eta_minutes ?? undefined,
+    crewLead: row.crew_lead,
+  };
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mapVolunteerFromDb(row: any): Volunteer {
+  return {
+    id: row.id,
+    name: row.name,
+    skills: row.skills || [],
+    location: row.location,
+    lat: row.lat,
+    lng: row.lng,
+    available: row.available,
+    phone: row.phone,
+    assignedRequestId: row.assigned_request_id ?? undefined,
+    taskStatus: row.task_status,
+    avatarPreview: row.avatar_preview ?? undefined,
+  };
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mapRequestFromDb(row: any): EmergencyRequest {
+  return {
+    id: row.id,
+    requesterName: row.requester_name,
+    contact: row.contact,
+    category: row.category,
+    bloodGroup: row.blood_group,
+    location: row.location,
+    lat: row.lat,
+    lng: row.lng,
+    description: row.description,
+    priority: row.priority,
+    aiSuggestedCategory: row.ai_suggested_category ?? undefined,
+    aiSuggestedPriority: row.ai_suggested_priority ?? undefined,
+    aiSummary: row.ai_summary ?? undefined,
+    aiSource: row.ai_source ?? undefined,
+    status: row.status,
+    assignedHospital: row.assigned_hospital ?? undefined,
+    assignedAmbulance: row.assigned_ambulance ?? undefined,
+    assignedVolunteer: row.assigned_volunteer ?? undefined,
+    attachmentPreview: row.attachment_preview ?? undefined,
+    attachmentName: row.attachment_name ?? undefined,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    timeline: (row.timeline as TimelineEntry[]) || [],
+  };
+}
+
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [requests, setRequests] = useState<EmergencyRequest[]>(DEMO_REQUESTS);
-  const [donors, setDonors] = useState<BloodDonor[]>(DEMO_DONORS);
-  const [hospitals, setHospitals] = useState<Hospital[]>(DEMO_HOSPITALS);
-  const [ambulances] = useState<Ambulance[]>(DEMO_AMBULANCES);
-  const [volunteers, setVolunteers] = useState<Volunteer[]>(DEMO_VOLUNTEERS);
+  const [requests, setRequests] = useState<EmergencyRequest[]>(() =>
+    readLocal(LS_KEYS.requests, DEMO_REQUESTS)
+  );
+  const [donors, setDonors] = useState<BloodDonor[]>(() =>
+    readLocal(LS_KEYS.donors, DEMO_DONORS)
+  );
+  const [hospitals, setHospitals] = useState<Hospital[]>(() =>
+    readLocal(LS_KEYS.hospitals, DEMO_HOSPITALS)
+  );
+  const [ambulances, setAmbulances] = useState<Ambulance[]>(DEMO_AMBULANCES);
+  const [volunteers, setVolunteers] = useState<Volunteer[]>(() =>
+    readLocal(LS_KEYS.volunteers, DEMO_VOLUNTEERS)
+  );
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const storageMode: 'supabase' | 'local-storage' = isSupabaseConfigured
+    ? 'supabase'
+    : 'local-storage';
+
+  // Sync to browser localStorage when running without Supabase
+  useEffect(() => writeLocal(LS_KEYS.requests, requests), [requests]);
+  useEffect(() => writeLocal(LS_KEYS.donors, donors), [donors]);
+  useEffect(() => writeLocal(LS_KEYS.hospitals, hospitals), [hospitals]);
+  useEffect(() => writeLocal(LS_KEYS.volunteers, volunteers), [volunteers]);
+
+  // Initial fetch from Supabase when configured
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) return;
+    const client = supabase;
+
+    async function loadFromSupabase() {
+      try {
+        const [hospRes, donRes, ambRes, volRes, reqRes] = await Promise.all([
+          client.from('hospitals').select('*'),
+          client.from('blood_donors').select('*').order('created_at', { ascending: false }),
+          client.from('ambulances').select('*'),
+          client.from('volunteers').select('*').order('created_at', { ascending: false }),
+          client.from('emergency_requests').select('*').order('created_at', { ascending: false }),
+        ]);
+
+        if (hospRes.data && hospRes.data.length > 0) {
+          setHospitals(hospRes.data.map(mapHospitalFromDb));
+        }
+        if (donRes.data && donRes.data.length > 0) {
+          setDonors(donRes.data.map(mapDonorFromDb));
+        }
+        if (ambRes.data && ambRes.data.length > 0) {
+          setAmbulances(ambRes.data.map(mapAmbulanceFromDb));
+        }
+        if (volRes.data && volRes.data.length > 0) {
+          setVolunteers(volRes.data.map(mapVolunteerFromDb));
+        }
+        if (reqRes.data && reqRes.data.length > 0) {
+          setRequests(reqRes.data.map(mapRequestFromDb));
+        }
+      } catch (err) {
+        console.error('Supabase initial load failed:', err);
+      }
+    }
+
+    loadFromSupabase();
+  }, []);
 
   const addToast = (toast: Omit<ToastMessage, 'id'>) => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -72,6 +256,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const dismissToast = (id: string) => {
     setToasts((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const notifyDbError = (action: string, error: { message: string } | null) => {
+    if (!error) return;
+    console.error(`Supabase ${action} error:`, error);
+    addToast({
+      type: 'warning',
+      title: 'Cloud Sync Warning',
+      message: `Saved locally, but Supabase ${action} returned: ${error.message}`,
+    });
   };
 
   const addRequest: AppContextValue['addRequest'] = (input) => {
@@ -93,6 +287,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     setRequests((prev) => [newRequest, ...prev]);
+
+    if (isSupabaseConfigured && supabase) {
+      supabase
+        .from('emergency_requests')
+        .insert({
+          id: newRequest.id,
+          requester_name: newRequest.requesterName,
+          contact: newRequest.contact,
+          category: newRequest.category,
+          blood_group: newRequest.bloodGroup,
+          location: newRequest.location,
+          lat: newRequest.lat,
+          lng: newRequest.lng,
+          description: newRequest.description,
+          priority: newRequest.priority,
+          ai_suggested_category: newRequest.aiSuggestedCategory ?? null,
+          ai_suggested_priority: newRequest.aiSuggestedPriority ?? null,
+          ai_summary: newRequest.aiSummary ?? null,
+          ai_source: newRequest.aiSource ?? null,
+          status: newRequest.status,
+          attachment_preview: newRequest.attachmentPreview ?? null,
+          attachment_name: newRequest.attachmentName ?? null,
+          timeline: newRequest.timeline,
+          created_at: newRequest.createdAt,
+          updated_at: newRequest.updatedAt,
+        })
+        .then(({ error }) => notifyDbError('insert request', error));
+    }
+
     addToast({
       type: 'success',
       title: `Request ${id} Logged`,
@@ -107,12 +330,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     note,
     assignedResources
   ) => {
+    let updatedPayload: EmergencyRequest | undefined;
+
     setRequests((prev) =>
       prev.map((req) => {
         if (req.id !== id) return req;
         const entryNote =
           note?.trim() || `Request moved to "${status}" by operations coordinator.`;
-        return {
+        updatedPayload = {
           ...req,
           status,
           assignedHospital: assignedResources?.hospital ?? req.assignedHospital,
@@ -128,8 +353,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             },
           ],
         };
+        return updatedPayload;
       })
     );
+
+    if (isSupabaseConfigured && supabase && updatedPayload) {
+      supabase
+        .from('emergency_requests')
+        .update({
+          status: updatedPayload.status,
+          assigned_hospital: updatedPayload.assignedHospital ?? null,
+          assigned_ambulance: updatedPayload.assignedAmbulance ?? null,
+          assigned_volunteer: updatedPayload.assignedVolunteer ?? null,
+          timeline: updatedPayload.timeline,
+          updated_at: updatedPayload.updatedAt,
+        })
+        .eq('id', id)
+        .then(({ error }) => notifyDbError('update request', error));
+    }
 
     addToast({
       type: 'info',
@@ -146,20 +387,54 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         'Requires hospital blood bank cross-match verification before transfusion.',
     };
     setDonors((prev) => [newDonor, ...prev]);
+
+    if (isSupabaseConfigured && supabase) {
+      supabase
+        .from('blood_donors')
+        .insert({
+          id: newDonor.id,
+          name: newDonor.name,
+          blood_group: newDonor.bloodGroup,
+          location: newDonor.location,
+          lat: newDonor.lat,
+          lng: newDonor.lng,
+          available: newDonor.available,
+          contact_phone: newDonor.contactPhone,
+          last_donated: newDonor.lastDonated,
+          blood_bank_verification_note: newDonor.bloodBankVerificationNote,
+        })
+        .then(({ error }) => notifyDbError('insert donor', error));
+    }
+
     addToast({
       type: 'success',
       title: 'Donor Registered',
-      message: `${donorInput.name} (${donorInput.bloodGroup}) added to demo registry.`,
+      message: `${donorInput.name} (${donorInput.bloodGroup}) saved to registry.`,
     });
   };
 
   const toggleDonorAvailability = (id: string) => {
+    let nextAvailable: boolean | undefined;
     setDonors((prev) =>
-      prev.map((d) => (d.id === id ? { ...d, available: !d.available } : d))
+      prev.map((d) => {
+        if (d.id !== id) return d;
+        nextAvailable = !d.available;
+        return { ...d, available: nextAvailable };
+      })
     );
+
+    if (isSupabaseConfigured && supabase && nextAvailable !== undefined) {
+      supabase
+        .from('blood_donors')
+        .update({ available: nextAvailable })
+        .eq('id', id)
+        .then(({ error }) => notifyDbError('update donor', error));
+    }
   };
 
   const updateHospitalBeds = (id: string, availableBeds: number, icuAvailable: number) => {
+    let updated: Hospital | undefined;
+
     setHospitals((prev) =>
       prev.map((h) => {
         if (h.id !== id) return h;
@@ -167,19 +442,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const clampedIcu = Math.max(0, Math.min(h.icuTotal, icuAvailable));
         const status: Hospital['availabilityStatus'] =
           clampedBeds === 0 ? 'Full' : clampedBeds <= 10 ? 'Limited' : 'Available';
-        return {
+        updated = {
           ...h,
           availableBeds: clampedBeds,
           icuAvailable: clampedIcu,
           availabilityStatus: status,
           lastUpdated: 'Just now',
         };
+        return updated;
       })
     );
+
+    if (isSupabaseConfigured && supabase && updated) {
+      supabase
+        .from('hospitals')
+        .update({
+          available_beds: updated.availableBeds,
+          icu_available: updated.icuAvailable,
+          availability_status: updated.availabilityStatus,
+          last_updated: updated.lastUpdated,
+        })
+        .eq('id', id)
+        .then(({ error }) => notifyDbError('update hospital', error));
+    }
+
     addToast({
       type: 'success',
       title: 'Hospital Capacity Updated',
-      message: 'Bed & ICU counts updated in real time.',
+      message: 'Bed & ICU counts saved.',
     });
   };
 
@@ -190,10 +480,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       taskStatus: 'Standby',
     };
     setVolunteers((prev) => [newVolunteer, ...prev]);
+
+    if (isSupabaseConfigured && supabase) {
+      supabase
+        .from('volunteers')
+        .insert({
+          id: newVolunteer.id,
+          name: newVolunteer.name,
+          skills: newVolunteer.skills,
+          location: newVolunteer.location,
+          lat: newVolunteer.lat,
+          lng: newVolunteer.lng,
+          available: newVolunteer.available,
+          phone: newVolunteer.phone,
+          task_status: newVolunteer.taskStatus,
+          avatar_preview: newVolunteer.avatarPreview ?? null,
+        })
+        .then(({ error }) => notifyDbError('insert volunteer', error));
+    }
+
     addToast({
       type: 'success',
       title: 'Volunteer Registered',
-      message: `${volInput.name} is now listed in the coordination roster.`,
+      message: `${volInput.name} saved to coordination roster.`,
     });
   };
 
@@ -209,6 +518,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       )
     );
 
+    if (isSupabaseConfigured && supabase) {
+      supabase
+        .from('volunteers')
+        .update({
+          assigned_request_id: requestId,
+          task_status: 'Assigned',
+          available: false,
+        })
+        .eq('id', volunteerId)
+        .then(({ error }) => notifyDbError('assign volunteer', error));
+    }
+
     updateRequestStatus(
       requestId,
       'Assigned',
@@ -218,17 +539,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateVolunteerTaskStatus = (volunteerId: string, taskStatus: VolunteerTaskStatus) => {
+    const available = taskStatus === 'Standby' || taskStatus === 'Completed';
     setVolunteers((prev) =>
-      prev.map((v) =>
-        v.id === volunteerId
-          ? {
-              ...v,
-              taskStatus,
-              available: taskStatus === 'Standby' || taskStatus === 'Completed',
-            }
-          : v
-      )
+      prev.map((v) => (v.id === volunteerId ? { ...v, taskStatus, available } : v))
     );
+
+    if (isSupabaseConfigured && supabase) {
+      supabase
+        .from('volunteers')
+        .update({ task_status: taskStatus, available })
+        .eq('id', volunteerId)
+        .then(({ error }) => notifyDbError('update volunteer status', error));
+    }
+
     addToast({
       type: 'info',
       title: 'Volunteer Status Updated',
@@ -245,6 +568,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ambulances,
         volunteers,
         toasts,
+        storageMode,
         addToast,
         dismissToast,
         addRequest,
