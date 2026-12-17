@@ -6,12 +6,14 @@ import {
   DEMO_REQUESTS,
   DEMO_VOLUNTEERS,
 } from '../data/mockData';
+import { fetchNearbyLiveHospitals } from '../lib/api';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import {
   Ambulance,
   BloodDonor,
   EmergencyRequest,
   Hospital,
+  LiveHospital,
   RequestStatus,
   TimelineEntry,
   ToastMessage,
@@ -27,6 +29,12 @@ interface AppContextValue {
   volunteers: Volunteer[];
   toasts: ToastMessage[];
   storageMode: 'supabase' | 'local-storage';
+  userLocation: { lat: number; lng: number } | null;
+  liveHospitals: LiveHospital[];
+  liveLoading: boolean;
+  liveError: string | null;
+  liveRadiusKm: number;
+  detectNearbyHospitals: (radiusKm?: number) => void;
   addToast: (toast: Omit<ToastMessage, 'id'>) => void;
   dismissToast: (id: string) => void;
   addRequest: (
@@ -197,6 +205,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     readLocal(LS_KEYS.volunteers, DEMO_VOLUNTEERS)
   );
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(null);
+  const [liveHospitals, setLiveHospitals] = useState<LiveHospital[]>([]);
+  const [liveLoading, setLiveLoading] = useState(false);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [liveRadiusKm, setLiveRadiusKm] = useState(10);
 
   const storageMode: 'supabase' | 'local-storage' = isSupabaseConfigured
     ? 'supabase'
@@ -559,6 +572,53 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
+  const detectNearbyHospitals = (radiusKm = liveRadiusKm) => {
+    setLiveRadiusKm(radiusKm);
+    setLiveError(null);
+
+    if (!navigator.geolocation) {
+      const msg = 'Geolocation is not supported by your browser.';
+      setLiveError(msg);
+      addToast({ type: 'error', title: 'Location Unavailable', message: msg });
+      return;
+    }
+
+    setLiveLoading(true);
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        setUserLocation({ lat, lng });
+
+        try {
+          const data = await fetchNearbyLiveHospitals(lat, lng, radiusKm);
+          setLiveHospitals(data.hospitals);
+          addToast({
+            type: 'success',
+            title: `Found ${data.count} Nearby Hospitals`,
+            message: `Showing real hospitals within ${radiusKm} km of your live location.`,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Unable to fetch nearby hospitals.';
+          setLiveError(msg);
+          addToast({ type: 'error', title: 'Hospital Lookup Failed', message: msg });
+        } finally {
+          setLiveLoading(false);
+        }
+      },
+      (geoErr) => {
+        setLiveLoading(false);
+        const msg =
+          geoErr.code === geoErr.PERMISSION_DENIED
+            ? 'Location permission denied. Please allow location access in your browser.'
+            : 'Unable to determine your live GPS position. Please try again.';
+        setLiveError(msg);
+        addToast({ type: 'warning', title: 'Location Access Needed', message: msg });
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
+    );
+  };
+
   return (
     <AppContext.Provider
       value={{
@@ -569,6 +629,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         volunteers,
         toasts,
         storageMode,
+        userLocation,
+        liveHospitals,
+        liveLoading,
+        liveError,
+        liveRadiusKm,
+        detectNearbyHospitals,
         addToast,
         dismissToast,
         addRequest,

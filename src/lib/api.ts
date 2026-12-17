@@ -1,4 +1,26 @@
-import { EmergencyCategory, EmergencyPriority } from '../types';
+import { EmergencyCategory, EmergencyPriority, LiveHospital } from '../types';
+
+export interface NearbyHospitalsResponse {
+  center: { lat: number; lng: number };
+  radiusKm: number;
+  count: number;
+  hospitals: LiveHospital[];
+}
+
+export async function fetchNearbyLiveHospitals(
+  lat: number,
+  lng: number,
+  radiusKm = 10
+): Promise<NearbyHospitalsResponse> {
+  const res = await fetch(
+    `/api/nearby-hospitals?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}&radiusKm=${encodeURIComponent(radiusKm)}`
+  );
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || `Failed to load nearby hospitals (${res.status})`);
+  }
+  return (await res.json()) as NearbyHospitalsResponse;
+}
 
 export interface AIClassificationResponse {
   category: EmergencyCategory;

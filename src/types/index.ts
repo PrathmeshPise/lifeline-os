@@ -78,6 +78,19 @@ export interface Hospital {
   lastUpdated: string;
 }
 
+export interface LiveHospital {
+  id: string;
+  name: string;
+  address: string;
+  lat: number;
+  lng: number;
+  distanceKm: number;
+  phone?: string;
+  emergencyCapable?: string;
+  website?: string;
+  source: 'OpenStreetMap Live';
+}
+
 export interface Ambulance {
   id: string;
   unitCode: string;
