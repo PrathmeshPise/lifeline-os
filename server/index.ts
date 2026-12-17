@@ -67,6 +67,17 @@ interface OverpassElement {
   tags?: Record<string, string>;
 }
 
+interface NominatimItem {
+  osm_type: string;
+  osm_id: number;
+  lat: string;
+  lon: string;
+  name?: string;
+  display_name?: string;
+  address?: Record<string, string>;
+  extratags?: Record<string, string>;
+}
+
 app.get('/api/nearby-hospitals', async (req, res) => {
   const lat = Number(req.query.lat);
   const lng = Number(req.query.lng);
@@ -79,96 +90,162 @@ app.get('/api/nearby-hospitals', async (req, res) => {
 
   const radiusMeters = Math.round(radiusKm * 1000);
   const query = `
-    [out:json][timeout:15];
+    [out:json][timeout:10];
     (
-      node["amenity"="hospital"](around:${radiusMeters},${lat},${lng});
+      node["amenity"~"hospital|clinic"](around:${radiusMeters},${lat},${lng});
       way["amenity"="hospital"](around:${radiusMeters},${lat},${lng});
-      relation["amenity"="hospital"](around:${radiusMeters},${lat},${lng});
     );
     out center tags;
   `;
 
-  const endpoints = [
+  const overpassMirrors = [
     'https://overpass-api.de/api/interpreter',
-    'https://overpass.kumi.systems/api/interpreter',
+    'https://lz4.overpass-api.de/api/interpreter',
+    'https://z.overpass-api.de/api/interpreter',
+    'https://overpass.private.coffee/api/interpreter',
   ];
 
-  let elements: OverpassElement[] = [];
-  let lastErr: unknown;
+  const collected: {
+    id: string;
+    name: string;
+    address: string;
+    city?: string;
+    state?: string;
+    lat: number;
+    lng: number;
+    distanceKm: number;
+    phone?: string;
+    emergencyCapable?: string;
+    website?: string;
+    source: 'OpenStreetMap Live';
+  }[] = [];
+  const seen = new Set<string>();
 
-  for (const endpoint of endpoints) {
+  for (const endpoint of overpassMirrors) {
     try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7000);
       const response = await fetch(endpoint, {
         method: 'POST',
+        signal: controller.signal,
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
           'User-Agent': 'LifeLine-OS-Emergency-Coordination/1.0',
         },
         body: `data=${encodeURIComponent(query)}`,
       });
-      if (!response.ok) throw new Error(`Overpass status ${response.status}`);
+      clearTimeout(timer);
+      if (!response.ok) continue;
+
       const json = (await response.json()) as { elements?: OverpassElement[] };
-      elements = json.elements || [];
-      lastErr = null;
-      break;
-    } catch (err) {
-      lastErr = err;
+      const elements = json.elements || [];
+      for (const el of elements) {
+        const hLat = el.lat ?? el.center?.lat;
+        const hLng = el.lon ?? el.center?.lon;
+        const tags = el.tags || {};
+        const name = (tags.name || tags['name:en'] || '').trim();
+        if (!hLat || !hLng || !name) continue;
+
+        const key = `${name.toLowerCase()}-${hLat.toFixed(3)}-${hLng.toFixed(3)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        const addressParts = [
+          tags['addr:housenumber'],
+          tags['addr:street'],
+          tags['addr:suburb'] || tags['addr:neighbourhood'],
+          tags['addr:city'] || tags['addr:town'] || tags['addr:district'],
+          tags['addr:state'],
+        ].filter(Boolean);
+
+        collected.push({
+          id: `osm-${el.type}-${el.id}`,
+          name,
+          address:
+            addressParts.length > 0
+              ? addressParts.join(', ')
+              : tags['addr:full'] || 'Listed on OpenStreetMap',
+          city: tags['addr:city'] || tags['addr:town'] || tags['addr:district'],
+          state: tags['addr:state'],
+          lat: hLat,
+          lng: hLng,
+          distanceKm: Number(haversineKm(lat, lng, hLat, hLng).toFixed(2)),
+          phone: tags.phone || tags['contact:phone'] || undefined,
+          emergencyCapable: tags.emergency || undefined,
+          website: tags.website || tags['contact:website'] || undefined,
+          source: 'OpenStreetMap Live',
+        });
+      }
+      if (collected.length > 0) break;
+    } catch {
+      // Try next mirror
     }
   }
 
-  if (lastErr) {
-    console.error('Nearby hospitals lookup failed:', lastErr);
-    res.status(502).json({
-      error: 'Unable to fetch live hospital data from OpenStreetMap right now. Please try again.',
-    });
-    return;
+  // Fallback to Nominatim if Overpass mirrors were rate-limited or empty
+  if (collected.length === 0) {
+    try {
+      const latDelta = radiusKm / 111;
+      const lngDelta = radiusKm / (111 * Math.cos((lat * Math.PI) / 180));
+      const viewbox = `${lng - lngDelta},${lat - latDelta},${lng + lngDelta},${lat + latDelta}`;
+      const nomUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
+        '[hospital]'
+      )}&viewbox=${viewbox}&bounded=1&format=jsonv2&addressdetails=1&extratags=1&limit=35`;
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7000);
+      const nomRes = await fetch(nomUrl, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'LifeLine-OS-Emergency-Coordination/1.0',
+          'Accept-Language': 'en',
+        },
+      });
+      clearTimeout(timer);
+
+      if (nomRes.ok) {
+        const items = (await nomRes.json()) as NominatimItem[];
+        for (const item of items) {
+          const hLat = Number(item.lat);
+          const hLng = Number(item.lon);
+          const name = (item.name || item.display_name?.split(',')[0] || '').trim();
+          if (!Number.isFinite(hLat) || !Number.isFinite(hLng) || !name) continue;
+
+          const dist = haversineKm(lat, lng, hLat, hLng);
+          if (dist > radiusKm) continue;
+
+          const key = `${name.toLowerCase()}-${hLat.toFixed(3)}-${hLng.toFixed(3)}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+
+          collected.push({
+            id: `nom-${item.osm_type}-${item.osm_id}`,
+            name,
+            address: item.display_name || 'Listed on OpenStreetMap',
+            city: item.address?.city || item.address?.town || item.address?.county,
+            state: item.address?.state,
+            lat: hLat,
+            lng: hLng,
+            distanceKm: Number(dist.toFixed(2)),
+            phone: item.extratags?.phone || item.extratags?.['contact:phone'],
+            emergencyCapable: item.extratags?.emergency,
+            website: item.extratags?.website || item.extratags?.['contact:website'],
+            source: 'OpenStreetMap Live',
+          });
+        }
+      }
+    } catch {
+      // Browser fallback + regional directory will handle it cleanly
+    }
   }
 
-  const seenNames = new Set<string>();
-  const hospitals = elements
-    .map((el) => {
-      const hLat = el.lat ?? el.center?.lat;
-      const hLng = el.lon ?? el.center?.lon;
-      const tags = el.tags || {};
-      const name = (tags.name || tags['name:en'] || '').trim();
-      if (!hLat || !hLng || !name) return null;
-
-      const dedupeKey = `${name.toLowerCase()}-${hLat.toFixed(3)}-${hLng.toFixed(3)}`;
-      if (seenNames.has(dedupeKey)) return null;
-      seenNames.add(dedupeKey);
-
-      const addressParts = [
-        tags['addr:housenumber'],
-        tags['addr:street'],
-        tags['addr:suburb'] || tags['addr:neighbourhood'],
-        tags['addr:city'] || tags['addr:town'] || tags['addr:district'],
-      ].filter(Boolean);
-
-      return {
-        id: `osm-${el.type}-${el.id}`,
-        name,
-        address:
-          addressParts.length > 0
-            ? addressParts.join(', ')
-            : tags['addr:full'] || 'Address listed on OpenStreetMap',
-        lat: hLat,
-        lng: hLng,
-        distanceKm: Number(haversineKm(lat, lng, hLat, hLng).toFixed(2)),
-        phone: tags.phone || tags['contact:phone'] || undefined,
-        emergencyCapable: tags.emergency || undefined,
-        website: tags.website || tags['contact:website'] || undefined,
-        source: 'OpenStreetMap Live' as const,
-      };
-    })
-    .filter((item): item is NonNullable<typeof item> => item !== null)
-    .sort((a, b) => a.distanceKm - b.distanceKm)
-    .slice(0, 40);
+  collected.sort((a, b) => a.distanceKm - b.distanceKm);
 
   res.json({
     center: { lat, lng },
     radiusKm,
-    count: hospitals.length,
-    hospitals,
+    count: collected.length,
+    hospitals: collected.slice(0, 40),
   });
 });
 

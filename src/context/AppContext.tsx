@@ -6,9 +6,10 @@ import {
   DEMO_REQUESTS,
   DEMO_VOLUNTEERS,
 } from '../data/mockData';
-import { fetchNearbyLiveHospitals } from '../lib/api';
+import { fetchDrivingRoute, fetchNearbyLiveHospitals } from '../lib/api';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import {
+  ActiveRoute,
   Ambulance,
   BloodDonor,
   EmergencyRequest,
@@ -34,7 +35,20 @@ interface AppContextValue {
   liveLoading: boolean;
   liveError: string | null;
   liveRadiusKm: number;
+  activeRoute: ActiveRoute | null;
+  routeLoading: boolean;
+  mapFocus: { lat: number; lng: number; zoom?: number } | null;
+  setMapFocus: (focus: { lat: number; lng: number; zoom?: number } | null) => void;
   detectNearbyHospitals: (radiusKm?: number) => void;
+  showDirectionsToHospital: (dest: {
+    id: string;
+    name: string;
+    address: string;
+    phone?: string;
+    lat: number;
+    lng: number;
+  }) => Promise<void>;
+  clearActiveRoute: () => void;
   addToast: (toast: Omit<ToastMessage, 'id'>) => void;
   dismissToast: (id: string) => void;
   addRequest: (
@@ -210,6 +224,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [liveLoading, setLiveLoading] = useState(false);
   const [liveError, setLiveError] = useState<string | null>(null);
   const [liveRadiusKm, setLiveRadiusKm] = useState(10);
+  const [activeRoute, setActiveRoute] = useState<ActiveRoute | null>(null);
+  const [routeLoading, setRouteLoading] = useState(false);
+  const [mapFocus, setMapFocus] = useState<{ lat: number; lng: number; zoom?: number } | null>(null);
 
   const storageMode: 'supabase' | 'local-storage' = isSupabaseConfigured
     ? 'supabase'
@@ -589,6 +606,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const lat = pos.coords.latitude;
         const lng = pos.coords.longitude;
         setUserLocation({ lat, lng });
+        setMapFocus({ lat, lng, zoom: 13 });
 
         try {
           const data = await fetchNearbyLiveHospitals(lat, lng, radiusKm);
@@ -596,7 +614,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           addToast({
             type: 'success',
             title: `Found ${data.count} Nearby Hospitals`,
-            message: `Showing real hospitals within ${radiusKm} km of your live location.`,
+            message: `Showing hospitals within ${radiusKm} km of your live location.`,
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Unable to fetch nearby hospitals.';
@@ -619,6 +637,60 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   };
 
+  const showDirectionsToHospital = async (dest: {
+    id: string;
+    name: string;
+    address: string;
+    phone?: string;
+    lat: number;
+    lng: number;
+  }) => {
+    setRouteLoading(true);
+
+    const resolveOrigin = (): Promise<{ lat: number; lng: number }> =>
+      new Promise((resolve) => {
+        if (userLocation) {
+          resolve(userLocation);
+          return;
+        }
+        if (!navigator.geolocation) {
+          resolve({ lat: dest.lat - 0.02, lng: dest.lng - 0.02 });
+          return;
+        }
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            const loc = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+            setUserLocation(loc);
+            resolve(loc);
+          },
+          () => resolve({ lat: dest.lat - 0.02, lng: dest.lng - 0.02 }),
+          { enableHighAccuracy: true, timeout: 6000, maximumAge: 60000 }
+        );
+      });
+
+    try {
+      const origin = await resolveOrigin();
+      const route = await fetchDrivingRoute(origin.lat, origin.lng, dest);
+      setActiveRoute(route);
+      setMapFocus({
+        lat: (origin.lat + dest.lat) / 2,
+        lng: (origin.lng + dest.lng) / 2,
+        zoom: 13,
+      });
+      addToast({
+        type: 'info',
+        title: `Route Ready (${route.distanceKm} km)`,
+        message: `Estimated ${route.durationMinutes} mins drive to ${dest.name}.`,
+      });
+    } finally {
+      setRouteLoading(false);
+    }
+  };
+
+  const clearActiveRoute = () => {
+    setActiveRoute(null);
+  };
+
   return (
     <AppContext.Provider
       value={{
@@ -634,7 +706,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         liveLoading,
         liveError,
         liveRadiusKm,
+        activeRoute,
+        routeLoading,
+        mapFocus,
+        setMapFocus,
         detectNearbyHospitals,
+        showDirectionsToHospital,
+        clearActiveRoute,
         addToast,
         dismissToast,
         addRequest,

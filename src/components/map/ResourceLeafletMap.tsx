@@ -1,31 +1,65 @@
 import React, { useEffect } from 'react';
-import { MapContainer, TileLayer, CircleMarker, Circle, Popup, useMap } from 'react-leaflet';
-import { Ambulance, BloodDonor, Hospital, LiveHospital, Volunteer } from '../../types';
+import {
+  MapContainer,
+  TileLayer,
+  CircleMarker,
+  Circle,
+  Polyline,
+  Popup,
+  useMap,
+} from 'react-leaflet';
+import { DirectoryHospital } from '../../data/indianHospitals';
+import {
+  ActiveRoute,
+  Ambulance,
+  BloodDonor,
+  Hospital,
+  LiveHospital,
+  Volunteer,
+} from '../../types';
 
 export type ResourceFilter = 'All' | 'Hospital' | 'Ambulance' | 'Donor' | 'Volunteer';
+
+export interface RouteDestinationInput {
+  id: string;
+  name: string;
+  address: string;
+  phone?: string;
+  lat: number;
+  lng: number;
+}
 
 interface ResourceLeafletMapProps {
   hospitals: Hospital[];
   liveHospitals: LiveHospital[];
+  directoryHospitals: DirectoryHospital[];
   userLocation: { lat: number; lng: number } | null;
+  mapFocus: { lat: number; lng: number; zoom?: number } | null;
+  activeRoute: ActiveRoute | null;
   radiusKm: number;
   ambulances: Ambulance[];
   donors: BloodDonor[];
   volunteers: Volunteer[];
   filter: ResourceFilter;
   searchQuery: string;
+  onSelectDirections: (dest: RouteDestinationInput) => void;
 }
 
-const RecenterOnLocation: React.FC<{ userLocation: { lat: number; lng: number } | null }> = ({
-  userLocation,
-}) => {
+const MapController: React.FC<{
+  mapFocus: { lat: number; lng: number; zoom?: number } | null;
+  activeRoute: ActiveRoute | null;
+}> = ({ mapFocus, activeRoute }) => {
   const map = useMap();
 
   useEffect(() => {
-    if (userLocation) {
-      map.flyTo([userLocation.lat, userLocation.lng], 13, { duration: 1.2 });
+    if (activeRoute && activeRoute.coordinates.length >= 2) {
+      map.fitBounds(activeRoute.coordinates, { padding: [48, 48] });
+      return;
     }
-  }, [map, userLocation]);
+    if (mapFocus) {
+      map.flyTo([mapFocus.lat, mapFocus.lng], mapFocus.zoom ?? 12, { duration: 1.0 });
+    }
+  }, [map, mapFocus, activeRoute]);
 
   return null;
 };
@@ -33,13 +67,17 @@ const RecenterOnLocation: React.FC<{ userLocation: { lat: number; lng: number } 
 export const ResourceLeafletMap: React.FC<ResourceLeafletMapProps> = ({
   hospitals,
   liveHospitals,
+  directoryHospitals,
   userLocation,
+  mapFocus,
+  activeRoute,
   radiusKm,
   ambulances,
   donors,
   volunteers,
   filter,
   searchQuery,
+  onSelectDirections,
 }) => {
   const q = searchQuery.trim().toLowerCase();
   const matches = (text: string) => !q || text.toLowerCase().includes(q);
@@ -51,23 +89,40 @@ export const ResourceLeafletMap: React.FC<ResourceLeafletMapProps> = ({
 
   const initialCenter: [number, number] = userLocation
     ? [userLocation.lat, userLocation.lng]
-    : [19.076, 72.8777];
+    : mapFocus
+    ? [mapFocus.lat, mapFocus.lng]
+    : [20.5937, 78.9629];
+
+  const liveNames = new Set(liveHospitals.map((lh) => lh.name.toLowerCase()));
 
   return (
-    <div className="h-[500px] w-full rounded-2xl overflow-hidden border border-navy-700/80 shadow-xl">
+    <div className="h-[520px] w-full rounded-2xl overflow-hidden border border-navy-700/80 shadow-xl">
       <MapContainer
         center={initialCenter}
-        zoom={userLocation ? 13 : 12}
+        zoom={userLocation ? 13 : 5}
         scrollWheelZoom={true}
         className="h-full w-full"
       >
-        <RecenterOnLocation userLocation={userLocation} />
+        <MapController mapFocus={mapFocus} activeRoute={activeRoute} />
 
         <TileLayer
           attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
           url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
         />
 
+        {/* Active Driving Route Polyline */}
+        {activeRoute && activeRoute.coordinates.length >= 2 && (
+          <Polyline
+            positions={activeRoute.coordinates}
+            pathOptions={{
+              color: '#2563EB',
+              weight: 6,
+              opacity: 0.9,
+            }}
+          />
+        )}
+
+        {/* User Live GPS Location */}
         {userLocation && (
           <>
             <Circle
@@ -76,7 +131,7 @@ export const ResourceLeafletMap: React.FC<ResourceLeafletMapProps> = ({
               pathOptions={{
                 color: '#38BDF8',
                 fillColor: '#38BDF8',
-                fillOpacity: 0.07,
+                fillOpacity: 0.06,
                 weight: 1.5,
                 dashArray: '6 6',
               }}
@@ -101,10 +156,10 @@ export const ResourceLeafletMap: React.FC<ResourceLeafletMapProps> = ({
           </>
         )}
 
-        {/* Real OpenStreetMap Hospitals near user's live location */}
+        {/* Live Nearby Hospitals (OpenStreetMap / Merged) */}
         {showHospitals &&
           liveHospitals
-            .filter((lh) => matches(`${lh.name} ${lh.address}`))
+            .filter((lh) => matches(`${lh.name} ${lh.address} ${lh.city || ''} ${lh.state || ''}`))
             .map((lh) => (
               <CircleMarker
                 key={lh.id}
@@ -113,19 +168,96 @@ export const ResourceLeafletMap: React.FC<ResourceLeafletMapProps> = ({
                 pathOptions={{ color: '#BAE6FD', fillColor: '#0284C7', fillOpacity: 0.95 }}
               >
                 <Popup>
-                  <div className="text-slate-900 text-xs space-y-1 max-w-[220px]">
+                  <div className="text-slate-900 text-xs space-y-1.5 max-w-[240px]">
                     <p className="font-bold text-sm">{lh.name}</p>
                     <p className="text-slate-600">{lh.address}</p>
-                    <p className="font-semibold text-sky-700">{lh.distanceKm} km away (Live OSM)</p>
+                    <p className="font-semibold text-sky-700">
+                      {lh.distanceKm} km away · {lh.source}
+                    </p>
                     {lh.phone && <p>Phone: {lh.phone}</p>}
-                    <a
-                      href={`https://www.google.com/maps/dir/?api=1&destination=${lh.lat},${lh.lng}`}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-block text-blue-600 underline font-semibold pt-1"
-                    >
-                      Open Directions →
-                    </a>
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSelectDirections({
+                            id: lh.id,
+                            name: lh.name,
+                            address: lh.address,
+                            phone: lh.phone,
+                            lat: lh.lat,
+                            lng: lh.lng,
+                          })
+                        }
+                        className="px-2.5 py-1 rounded bg-blue-600 text-white font-semibold"
+                      >
+                        Show Route Here
+                      </button>
+                      <a
+                        href={`https://www.google.com/maps/dir/?api=1&destination=${lh.lat},${lh.lng}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-2.5 py-1 rounded bg-slate-200 text-slate-900 font-semibold"
+                      >
+                        Google Maps
+                      </a>
+                    </div>
+                  </div>
+                </Popup>
+              </CircleMarker>
+            ))}
+
+        {/* All-States Hospital Directory Markers */}
+        {showHospitals &&
+          directoryHospitals
+            .filter(
+              (dh) =>
+                !liveNames.has(dh.name.toLowerCase()) &&
+                matches(`${dh.name} ${dh.city} ${dh.state} ${dh.address} ${dh.facilities.join(' ')}`)
+            )
+            .map((dh) => (
+              <CircleMarker
+                key={dh.id}
+                center={[dh.lat, dh.lng]}
+                radius={9}
+                pathOptions={{ color: '#7DD3FC', fillColor: '#0EA5E9', fillOpacity: 0.9 }}
+              >
+                <Popup>
+                  <div className="text-slate-900 text-xs space-y-1.5 max-w-[240px]">
+                    <p className="font-bold text-sm">{dh.name}</p>
+                    <p className="text-slate-600">
+                      {dh.city}, {dh.state}
+                    </p>
+                    <p className="text-slate-700">{dh.address}</p>
+                    <p>Phone: {dh.phone}</p>
+                    <p className="text-[11px] text-sky-700 font-medium">
+                      {dh.facilities.join(' · ')}
+                    </p>
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSelectDirections({
+                            id: dh.id,
+                            name: dh.name,
+                            address: dh.address,
+                            phone: dh.phone,
+                            lat: dh.lat,
+                            lng: dh.lng,
+                          })
+                        }
+                        className="px-2.5 py-1 rounded bg-blue-600 text-white font-semibold"
+                      >
+                        Show Route Here
+                      </button>
+                      <a
+                        href={`https://www.google.com/maps/dir/?api=1&destination=${dh.lat},${dh.lng}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-2.5 py-1 rounded bg-slate-200 text-slate-900 font-semibold"
+                      >
+                        Google Maps
+                      </a>
+                    </div>
                   </div>
                 </Popup>
               </CircleMarker>
@@ -139,20 +271,33 @@ export const ResourceLeafletMap: React.FC<ResourceLeafletMapProps> = ({
               <CircleMarker
                 key={h.id}
                 center={[h.lat, h.lng]}
-                radius={11}
+                radius={10}
                 pathOptions={{ color: '#38BDF8', fillColor: '#0369A1', fillOpacity: 0.85 }}
               >
                 <Popup>
-                  <div className="text-slate-900 text-xs space-y-1">
+                  <div className="text-slate-900 text-xs space-y-1.5">
                     <p className="font-bold text-sm">{h.name}</p>
                     <p className="text-slate-600">{h.location}</p>
                     <p>
                       Beds: <strong>{h.availableBeds}/{h.totalBeds}</strong> | ICU:{' '}
                       <strong>{h.icuAvailable}/{h.icuTotal}</strong>
                     </p>
-                    <p className="text-[11px] font-semibold text-sky-700">
-                      Status: {h.availabilityStatus}
-                    </p>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onSelectDirections({
+                          id: h.id,
+                          name: h.name,
+                          address: h.location,
+                          phone: h.phone,
+                          lat: h.lat,
+                          lng: h.lng,
+                        })
+                      }
+                      className="px-2.5 py-1 rounded bg-blue-600 text-white font-semibold"
+                    >
+                      Show Route Here
+                    </button>
                   </div>
                 </Popup>
               </CircleMarker>

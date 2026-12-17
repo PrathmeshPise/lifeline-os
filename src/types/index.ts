@@ -82,13 +82,36 @@ export interface LiveHospital {
   id: string;
   name: string;
   address: string;
+  city?: string;
+  state?: string;
   lat: number;
   lng: number;
   distanceKm: number;
   phone?: string;
   emergencyCapable?: string;
+  facilities?: string[];
   website?: string;
-  source: 'OpenStreetMap Live';
+  source: 'OpenStreetMap Live' | 'Regional Hospital Directory';
+}
+
+export interface RouteStep {
+  instruction: string;
+  distanceMeters: number;
+  durationSeconds: number;
+}
+
+export interface ActiveRoute {
+  destinationId: string;
+  destinationName: string;
+  destinationAddress: string;
+  destinationPhone?: string;
+  destinationLat: number;
+  destinationLng: number;
+  distanceKm: number;
+  durationMinutes: number;
+  coordinates: [number, number][];
+  steps: RouteStep[];
+  isFallbackLine?: boolean;
 }
 
 export interface Ambulance {
